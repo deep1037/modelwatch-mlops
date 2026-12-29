@@ -27,6 +27,7 @@ curl http://localhost:8000/api/drift
 ## Drift scenario
 
 The built-in scenario shifts selected Iris features with deterministic positive offsets and jitter. The `/api/drift` endpoint reports KS statistic and PSI per feature and emits an alert when either threshold exceeds 0.20.
+Submitted production samples can be analyzed with `POST /api/drift/analyze`; uploaded CSV files are retained in memory and can be monitored by filename.
 
 ## Architecture
 

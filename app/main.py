@@ -24,6 +24,7 @@ active_version: str | None = None
 prediction_history: list[dict] = []
 alerts: list[dict] = []
 baseline: dict[str, np.ndarray] | None = None
+uploaded_datasets: dict[str, pd.DataFrame] = {}
 
 
 class PredictRequest(BaseModel):
@@ -38,6 +39,10 @@ class TrainRequest(BaseModel):
 class AlertRequest(BaseModel):
     feature: str
     threshold: float = Field(default=0.2, gt=0, lt=1)
+
+
+class DriftRequest(BaseModel):
+    rows: list[dict]
 
 
 def train(test_size: float = 0.25, n_estimators: int = 100) -> dict:
@@ -135,6 +140,7 @@ async def upload_dataset(file: UploadFile) -> dict:
         raise HTTPException(400, "File must be a readable CSV") from exc
     if frame.empty:
         raise HTTPException(400, "CSV is empty")
+    uploaded_datasets[file.filename or "uploaded.csv"] = frame
     return {"filename": file.filename, "rows": len(frame), "columns": frame.columns.tolist(),
             "missing_values": int(frame.isna().sum().sum())}
 
@@ -160,6 +166,40 @@ def drift() -> dict:
                  "message": f"Drift detected in: {', '.join(shifted)}"}
         alerts.append(alert)
     return {"features": drift_features, "drift_detected": bool(shifted), "alerts": alerts[-10:]}
+
+
+@app.post("/api/drift/analyze")
+def analyze_production_drift(req: DriftRequest) -> dict:
+    if baseline is None:
+        raise HTTPException(409, "No training baseline")
+    frame = pd.DataFrame(req.rows)
+    feature_names = list(load_iris().feature_names)
+    features = {}
+    shifted = []
+    for name in feature_names:
+        if name not in frame.columns:
+            continue
+        current = pd.to_numeric(frame[name], errors="coerce").dropna().to_numpy()
+        if len(current) < 2:
+            continue
+        ks = float(ks_2samp(baseline[name], current).statistic)
+        psi_value = psi(baseline[name], current)
+        features[name] = {"ks": round(ks, 4), "psi": round(psi_value, 4),
+                          "drift": bool(ks > 0.2 or psi_value > 0.2)}
+        if features[name]["drift"]:
+            shifted.append(name)
+    if shifted:
+        alerts.append({"id": str(uuid.uuid4()), "severity": "warning",
+                       "message": f"Drift detected in submitted production samples: {', '.join(shifted)}"})
+    return {"features": features, "drift_detected": bool(shifted), "alerts": alerts[-10:]}
+
+
+@app.get("/api/datasets/{filename}/drift")
+def analyze_uploaded_dataset(filename: str) -> dict:
+    frame = uploaded_datasets.get(filename)
+    if frame is None:
+        raise HTTPException(404, "Uploaded dataset not found")
+    return analyze_production_drift(DriftRequest(rows=frame.to_dict(orient="records")))
 
 
 @app.get("/api/predictions")

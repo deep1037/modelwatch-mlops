@@ -20,3 +20,14 @@ def test_drift_detection():
     response = client.get("/api/drift")
     assert response.status_code == 200
     assert "drift_detected" in response.json()
+
+
+def test_submitted_samples_can_be_analyzed():
+    response = client.post("/api/drift/analyze", json={"rows": [
+        {"sepal length (cm)": 7.0, "sepal width (cm)": 3.2,
+         "petal length (cm)": 5.5, "petal width (cm)": 2.0},
+        {"sepal length (cm)": 7.2, "sepal width (cm)": 3.1,
+         "petal length (cm)": 5.8, "petal width (cm)": 2.1},
+    ]})
+    assert response.status_code == 200
+    assert "features" in response.json()
