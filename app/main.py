@@ -52,25 +52,21 @@ def train(test_size: float = 0.25, n_estimators: int = 100) -> dict:
     model = RandomForestClassifier(n_estimators=n_estimators, random_state=42)
     model.fit(X_train, y_train)
     accuracy = float(accuracy_score(y_test, model.predict(X_test)))
-    version = f"v{len(registry) + 1}"
-    record = {
-        "version": version,
-        "model": model,
-        "features": iris.feature_names,
-        "classes": iris.target_names.tolist(),
-        "accuracy": accuracy,
-        "training_rows": len(X_train),
-        "status": "registered",
-    }
-    registry[version] = record
+    training_baseline = {name: X_train[:, index].copy() for index, name in enumerate(iris.feature_names)}
     global active_version, baseline
-    if active_version is None:
-        active_version = version
-    baseline = {
-        iris.feature_names[index]: X_train[:, index].copy()
-        for index in range(X_train.shape[1])
-    }
-    return {key: value for key, value in record.items() if key != "model"}
+    with lock:
+        version = f"v{len(registry) + 1}"
+        record = {
+            "version": version, "model": model, "baseline": training_baseline,
+            "features": iris.feature_names, "classes": iris.target_names.tolist(),
+            "accuracy": accuracy, "training_rows": len(X_train), "status": "registered",
+        }
+        registry[version] = record
+        if active_version is None:
+            active_version = version
+            baseline = training_baseline
+            record["status"] = "active"
+        return {key: value for key, value in record.items() if key not in {"model", "baseline"}}
 
 
 def psi(reference: np.ndarray, current: np.ndarray, buckets: int = 10) -> float:
@@ -104,29 +100,37 @@ def train_model(req: TrainRequest) -> dict:
 
 @app.get("/api/models")
 def models() -> list[dict]:
-    return [{key: value for key, value in record.items() if key != "model"} for record in registry.values()]
+    with lock:
+        return [{key: value for key, value in record.items() if key not in {"model", "baseline"}} for record in registry.values()]
 
 
 @app.post("/api/models/{version}/activate")
 def activate(version: str) -> dict:
-    global active_version
-    if version not in registry:
-        raise HTTPException(404, "Model version not found")
-    active_version = version
-    return {"active_version": version}
+    global active_version, baseline
+    with lock:
+        if version not in registry:
+            raise HTTPException(404, "Model version not found")
+        if active_version is not None:
+            registry[active_version]["status"] = "registered"
+        active_version = version
+        baseline = registry[version]["baseline"]
+        registry[version]["status"] = "active"
+        return {"active_version": version}
 
 
 @app.post("/api/predict")
 def predict(req: PredictRequest) -> dict:
-    if active_version is None:
-        raise HTTPException(409, "No active model")
-    record = registry[active_version]
+    with lock:
+        version = active_version
+        if version is None:
+            raise HTTPException(409, "No active model")
+        record = registry[version]
     if len(req.features) != len(record["features"]):
         raise HTTPException(400, f"Expected {len(record['features'])} features")
     prediction = record["model"].predict([req.features])[0]
     probabilities = record["model"].predict_proba([req.features])[0].tolist()
     result = {"prediction": record["classes"][int(prediction)], "probabilities": probabilities,
-              "model_version": active_version}
+              "model_version": version}
     prediction_history.append(result)
     return result
 
@@ -147,7 +151,10 @@ async def upload_dataset(file: UploadFile) -> dict:
 
 @app.get("/api/drift")
 def drift() -> dict:
-    if baseline is None:
+    with lock:
+        reference = baseline
+        version = active_version
+    if reference is None:
         raise HTTPException(409, "No training baseline")
     iris = load_iris()
     drift_features = {}
@@ -155,8 +162,8 @@ def drift() -> dict:
     rng = np.random.default_rng(42)
     for index, name in enumerate(load_iris().feature_names):
         current = iris.data[:, index] + (rng.normal(0.8, 0.25, len(iris.data)) if index in (0, 2) else 0)
-        ks = float(ks_2samp(baseline[name], current).statistic)
-        psi_value = psi(baseline[name], current)
+        ks = float(ks_2samp(reference[name], current).statistic)
+        psi_value = psi(reference[name], current)
         drift_features[name] = {"ks": round(ks, 4), "psi": round(psi_value, 4),
                                 "drift": bool(ks > 0.2 or psi_value > 0.2)}
         if drift_features[name]["drift"]:
@@ -165,12 +172,15 @@ def drift() -> dict:
         alert = {"id": str(uuid.uuid4()), "severity": "warning",
                  "message": f"Drift detected in: {', '.join(shifted)}"}
         alerts.append(alert)
-    return {"features": drift_features, "drift_detected": bool(shifted), "alerts": alerts[-10:]}
+    return {"features": drift_features, "drift_detected": bool(shifted), "alerts": alerts[-10:], "model_version": version}
 
 
 @app.post("/api/drift/analyze")
 def analyze_production_drift(req: DriftRequest) -> dict:
-    if baseline is None:
+    with lock:
+        reference = baseline
+        version = active_version
+    if reference is None:
         raise HTTPException(409, "No training baseline")
     frame = pd.DataFrame(req.rows)
     feature_names = list(load_iris().feature_names)
@@ -179,19 +189,22 @@ def analyze_production_drift(req: DriftRequest) -> dict:
     for name in feature_names:
         if name not in frame.columns:
             continue
-        current = pd.to_numeric(frame[name], errors="coerce").dropna().to_numpy()
+        current = pd.to_numeric(frame[name], errors="coerce").to_numpy()
+        current = current[np.isfinite(current)]
         if len(current) < 2:
             continue
-        ks = float(ks_2samp(baseline[name], current).statistic)
-        psi_value = psi(baseline[name], current)
+        ks = float(ks_2samp(reference[name], current).statistic)
+        psi_value = psi(reference[name], current)
         features[name] = {"ks": round(ks, 4), "psi": round(psi_value, 4),
                           "drift": bool(ks > 0.2 or psi_value > 0.2)}
         if features[name]["drift"]:
             shifted.append(name)
+    if not features:
+        raise HTTPException(422, "Provide at least two valid numeric samples for a known feature")
     if shifted:
         alerts.append({"id": str(uuid.uuid4()), "severity": "warning",
                        "message": f"Drift detected in submitted production samples: {', '.join(shifted)}"})
-    return {"features": features, "drift_detected": bool(shifted), "alerts": alerts[-10:]}
+    return {"features": features, "drift_detected": bool(shifted), "alerts": alerts[-10:], "model_version": version}
 
 
 @app.get("/api/datasets/{filename}/drift")
@@ -214,8 +227,9 @@ def get_alerts() -> list[dict]:
 
 @app.get("/api/performance")
 def performance() -> list[dict]:
-    return [{key: record[key] for key in ("version", "accuracy", "training_rows", "status")}
-            for record in registry.values()]
+    with lock:
+        return [{key: record[key] for key in ("version", "accuracy", "training_rows", "status")}
+                for record in registry.values()]
 
 
 app.mount("/ui", StaticFiles(directory=str(Path(__file__).resolve().parent.parent / "static"), html=True), name="ui")
