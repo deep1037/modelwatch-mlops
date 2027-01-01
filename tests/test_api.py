@@ -31,3 +31,23 @@ def test_submitted_samples_can_be_analyzed():
     ]})
     assert response.status_code == 200
     assert "features" in response.json()
+
+
+def test_training_and_rollback_keep_version_specific_baselines():
+    import numpy as np
+    import app.main as module
+    initial = client.get("/health").json()["active_version"]
+    snapshot = {key: value.copy() for key, value in module.baseline.items()}
+    second = client.post("/api/train", json={"test_size": 0.5, "n_estimators": 10}).json()["version"]
+    assert client.get("/health").json()["active_version"] == initial
+    assert all(np.array_equal(value, module.baseline[key]) for key, value in snapshot.items())
+    assert client.post(f"/api/models/{second}/activate").status_code == 200
+    assert client.get("/api/drift").json()["model_version"] == second
+    assert any(not np.array_equal(value, module.baseline[key]) for key, value in snapshot.items())
+    assert client.post(f"/api/models/{initial}/activate").status_code == 200
+    assert all(np.array_equal(value, module.baseline[key]) for key, value in snapshot.items())
+    assert all("baseline" not in row for row in client.get("/api/models").json())
+
+
+def test_empty_production_samples_do_not_report_false_stability():
+    assert client.post("/api/drift/analyze", json={"rows": []}).status_code == 422
